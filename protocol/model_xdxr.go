@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -50,6 +51,8 @@ var XdxrCategoryName = map[uint8]string{
 
 // XdxrEvent 除权除息事件
 type XdxrEvent struct {
+	Exchange Exchange  //响应回显市场
+	Code     string    //响应回显6位代码(全0字节时为空串)
 	Date     time.Time //事件日期(除权除息日)
 	Category uint8     //事件类别,1=除权除息
 
@@ -88,8 +91,15 @@ func (this *XdxrEvent) String() string {
 
 // XdxrResp 除权除息信息响应
 type XdxrResp struct {
-	Count uint16
-	List  []*XdxrEvent
+	Count         uint16
+	List          []*XdxrEvent
+	DeclaredCount uint16 `json:"-"` //响应头声明条数(截断校验用)
+	Truncated     bool   `json:"-"` //短包/截断/日期异常标记(缓存严校验用)
+}
+
+func xdxrDayKey(t time.Time) int {
+	y, m, d := t.Date()
+	return y*10000 + int(m)*100 + d
 }
 
 // ExDividendSince 返回 since 之后、且事件日不晚于 today 的除权除息(category=1)事件
@@ -99,21 +109,95 @@ func (this *XdxrResp) ExDividendSince(since, today time.Time) []*XdxrEvent {
 	if this == nil {
 		return ls
 	}
+	sinceDay := xdxrDayKey(since)
+	todayDay := xdxrDayKey(today)
 	for _, v := range this.List {
 		if v.Category != XdxrCategory除权除息 {
 			continue
 		}
-		if v.Date.After(since) && !v.Date.After(today) {
+		d := xdxrDayKey(v.Date)
+		if d > sinceDay && d <= todayDay {
 			ls = append(ls, v)
 		}
 	}
 	return ls
 }
 
+// PriceAffectingEventsSince 返回 since 之后且不晚于 today 的可能影响复权价格的事件
+// 包含: category=1(除权除息)、11(扩缩股)、12(非流通股缩股)及未识别类别(保守失效)
+func (this *XdxrResp) PriceAffectingEventsSince(since, today time.Time) []*XdxrEvent {
+	ls := []*XdxrEvent(nil)
+	if this == nil {
+		return ls
+	}
+	sinceDay := xdxrDayKey(since)
+	todayDay := xdxrDayKey(today)
+	for _, v := range this.List {
+		affectPrice := v.Category == XdxrCategory除权除息 ||
+			v.Category == XdxrCategory扩缩股 ||
+			v.Category == XdxrCategory非流通股缩股 ||
+			v.Category == 0 || v.Category > XdxrCategory送认沽权证
+		if !affectPrice {
+			continue
+		}
+		d := xdxrDayKey(v.Date)
+		if d > sinceDay && d <= todayDay {
+			ls = append(ls, v)
+		}
+	}
+	return ls
+}
+
+// HasEchoMismatch 校验响应回显的市场与6位代码是否与请求一致(忽略未回显/全0代码)
+func (this *XdxrResp) HasEchoMismatch(exchange Exchange, number string) bool {
+	if this == nil {
+		return false
+	}
+	for _, v := range this.List {
+		if v == nil || v.Code == "" {
+			continue
+		}
+		if v.Exchange != exchange || v.Code != number {
+			return true
+		}
+	}
+	return false
+}
+
+func isSixDigits(s string) bool {
+	if len(s) != 6 {
+		return false
+	}
+	for i := 0; i < 6; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseXdxrCode 解析证券代码为(市场, 6位数字):
+// 支持 6 位(000001)、8 位带市场(SH600519/sz000001/BJ920751)及带点形式(sh.600519)。
+// 显式市场原样保留(SH000001 与 SZ000001 严格区分)。
+func ParseXdxrCode(code string) (Exchange, string, error) {
+	s := strings.TrimSpace(code)
+	if len(s) == 9 && s[2] == '.' {
+		s = s[:2] + s[3:]
+	}
+	exchange, number, err := DecodeCode(s)
+	if err != nil {
+		return 0, "", err
+	}
+	if !isSixDigits(number) {
+		return 0, "", fmt.Errorf("股票代码必须为6位数字: %s", code)
+	}
+	return exchange, number, nil
+}
+
 type xdxr struct{}
 
 /*
-Frame 除权除息请求帧
+Frame 除权除息请求帧(保留既有 6 位入参契约)
 
 对照 pytdx 固定头 0c1f187600010b000b000f000100:
 Prefix: 0c
@@ -123,13 +207,33 @@ Length: 0b00(11=数据域9+2)
 Type: 0f00(0x000f)
 Data: 0100 + market + code
 */
-func (xdxr) Frame(code string) (*Frame, error) {
+func (x xdxr) Frame(code string) (*Frame, error) {
 	if len(code) != 6 {
 		return nil, errors.New("股票代码长度错误")
 	}
 	exchange, number, err := DecodeCode(code)
 	if err != nil {
 		return nil, err
+	}
+	return x.FrameExchange(exchange, number)
+}
+
+// FrameCode 支持 6 位或带市场前缀(如 SH600519/SZ000001/BJ920751/sh.600519)的构帧入口
+func (x xdxr) FrameCode(code string) (*Frame, error) {
+	exchange, number, err := ParseXdxrCode(code)
+	if err != nil {
+		return nil, err
+	}
+	return x.FrameExchange(exchange, number)
+}
+
+// FrameExchange 按已解析市场与 6 位数字构帧(显式市场字节原样写入)
+func (xdxr) FrameExchange(exchange Exchange, number string) (*Frame, error) {
+	if exchange != ExchangeSZ && exchange != ExchangeSH && exchange != ExchangeBJ {
+		return nil, fmt.Errorf("无效市场类型: %d", exchange)
+	}
+	if !isSixDigits(number) {
+		return nil, errors.New("股票代码长度错误")
 	}
 	data := []byte{0x01, 0x00}
 	data = append(data, exchange.Uint8())
@@ -149,30 +253,46 @@ Decode 除权除息响应解析
 */
 func (xdxr) Decode(bs []byte) (*XdxrResp, error) {
 	if len(bs) < 11 {
-		//pytdx 在长度不足时返回空列表
-		return &XdxrResp{}, nil
+		//pytdx 在长度不足时返回空列表; 标记 Truncated 供缓存层识别短包
+		return &XdxrResp{Truncated: true}, nil
 	}
 	pos := 9
+	declared := Uint16(bs[pos : pos+2])
 	resp := &XdxrResp{
-		Count: Uint16(bs[pos : pos+2]),
+		Count:         declared,
+		DeclaredCount: declared,
 	}
 	pos += 2
+	if len(bs) < pos+int(declared)*29 {
+		resp.Truncated = true
+	}
 
-	for i := 0; i < int(resp.Count); i++ {
+	for i := 0; i < int(declared); i++ {
 		if pos+29 > len(bs) {
+			resp.Truncated = true
 			break
 		}
+		echoExchange := Exchange(bs[pos])
+		echoCode := strings.TrimRight(string(bs[pos+1:pos+7]), "\x00")
 		pos += 7 //market(1) + code(6)
 		pos += 1 //未知字节
 
 		zipday := Uint32(bs[pos : pos+4])
-		year := zipday / 10000
-		month := (zipday % 10000) / 100
-		day := zipday % 100
+		year := int(zipday / 10000)
+		month := int((zipday % 10000) / 100)
+		day := int(zipday % 100)
 		pos += 4
 
+		dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.Local)
+		if year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31 ||
+			dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
+			resp.Truncated = true
+		}
+
 		event := &XdxrEvent{
-			Date:     time.Date(int(year), time.Month(month), int(day), 0, 0, 0, 0, time.Local),
+			Exchange: echoExchange,
+			Code:     echoCode,
+			Date:     dt,
 			Category: bs[pos],
 		}
 		pos += 1

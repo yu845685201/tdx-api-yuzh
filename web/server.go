@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/injoyai/tdx"
@@ -23,6 +24,9 @@ var (
 )
 
 func init() {
+	if testing.Testing() {
+		return
+	}
 	var err error
 	// 连接通达信服务器
 	client, err = tdx.DialDefault(tdx.WithDebug(false))

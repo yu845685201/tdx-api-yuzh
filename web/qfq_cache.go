@@ -1,13 +1,16 @@
 package main
 
-// 前复权日K缓存模块（技术方案 V1.1 T3）
+// 前复权日K缓存模块（技术方案 V1.1 T3 + 2026-11-27 规范键/严校验修复）
 //
 // 设计要点:
 //  1. 缓存能力只经新接口 /api/kline-qfq 暴露,既有接口一行不改
 //  2. 既有 getQfqKlineDay 作为回源函数原样调用,不修改其签名与逻辑
-//  3. 存储复用 per-code SQLite(data/database/kline/{code}.db),与原始域 DayKline 分表
-//  4. 失效判定:仅 category=1 且事件日 <= 当日 的除权除息事件触发回源
-//  5. refresh=1 旁路缓存,供调用方检测命中后的重拉与周度校准修复使用
+//  3. 代码统一归一化为大写 8 位规范键(SH600519/SZ000001/BJ920751),锁/SQLite 文件/表内 code 一致,
+//     与存量 6169 个 8 位缓存文件无缝兼容,并消除大小写/6位与8位分裂及沪深同号串码风险
+//  4. 失效判定:XDXR 严校验(响应完整无截断、回显市场代码一致、无已生效除权/扩缩股/未知类事件)
+//     + 原始域尾部锚定日重叠校验(含有限扩窗与收盘价接缝容差 <= 10 厘)
+//  5. 盘中未收盘 bar 仅内存返回不冻结落盘,收盘后(>=15:05)正常追加持久化
+//  6. refresh=1 旁路缓存,供调用方检测命中后的重拉与周度校准修复使用
 
 import (
 	"database/sql"
@@ -29,8 +32,21 @@ import (
 const (
 	// qfqCacheVersion 缓存逻辑版本。上游价格/解析逻辑变更时需 +1,使存量缓存自动重建
 	qfqCacheVersion = 1
-	// qfqTailLimit 原始尾部拉取条数(覆盖停牌、节假日等导致的跳日)
+	// qfqTailLimit 原始尾部默认拉取条数(覆盖常规停牌、节假日等跳日)
 	qfqTailLimit = 10
+	// qfqMaxTailLimit 锚定日超出默认尾部时的有界扩窗上限
+	qfqMaxTailLimit = 60
+	// qfqAnchorPriceTol 锚定日缓存收盘价与原始收盘价允许的最大偏差(10厘=0.01元,吸收THS priceFactor四舍五入)
+	qfqAnchorPriceTol protocol.Price = 10
+)
+
+// 可替换依赖钩子(生产默认直连 client/getQfqKlineDay/time.Now,单元测试可注入离线替身)
+var (
+	qfqDatabaseDir = tdx.DefaultDatabaseDir
+	qfqFetchXdxr   = func(code string) (*protocol.XdxrResp, error) { return client.GetXdxr(code) }
+	qfqFetchRawDay = func(code string, start, count uint16) (*protocol.KlineResp, error) { return client.GetKlineDay(code, start, count) }
+	qfqFetchSource = func(code string) (*protocol.KlineResp, error) { return getQfqKlineDay(code) }
+	qfqNow         = time.Now
 )
 
 const qfqSchema = `
@@ -65,7 +81,17 @@ var (
 	qfqLocks  = map[string]*sync.Mutex{}
 )
 
-// qfqCodeLock 单股互斥,保护"读缓存 -> XDXR 校验 -> 追加"临界区
+// normalizeQfqCode 将输入代码归一化为大写 8 位规范键(如 SH600519/SZ000001/BJ920751)
+func normalizeQfqCode(raw string) (string, protocol.Exchange, string, error) {
+	exchange, number, err := protocol.ParseXdxrCode(raw)
+	if err != nil {
+		return "", 0, "", err
+	}
+	canon := strings.ToUpper(exchange.String()) + number
+	return canon, exchange, number, nil
+}
+
+// qfqCodeLock 单股互斥,保护"读缓存 -> XDXR 校验 -> 追加/重建"临界区
 func qfqCodeLock(code string) func() {
 	qfqLockMu.Lock()
 	mu, ok := qfqLocks[code]
@@ -97,36 +123,37 @@ type qfqMeta struct {
 }
 
 func qfqDBPath(code string) string {
-	return filepath.Join(tdx.DefaultDatabaseDir, "kline", code+".db")
+	return filepath.Join(qfqDatabaseDir, "kline", code+".db")
 }
 
-// qfqSchemaReady 已建表的代码集合,避免每次请求重复执行 DDL
+// qfqSchemaReady 已建表的数据库文件路径集合,避免每次请求重复执行 DDL
 var qfqSchemaReady sync.Map
 
 func openQfqDB(code string) (*sql.DB, error) {
-	dir := filepath.Join(tdx.DefaultDatabaseDir, "kline")
-	if _, ok := qfqSchemaReady.Load(code); !ok {
+	dbPath := qfqDBPath(code)
+	dir := filepath.Dir(dbPath)
+	if _, ok := qfqSchemaReady.Load(dbPath); !ok {
 		if err := os.MkdirAll(dir, 0777); err != nil {
 			return nil, err
 		}
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, code+".db"))
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, ok := qfqSchemaReady.Load(code); !ok {
+	if _, ok := qfqSchemaReady.Load(dbPath); !ok {
 		if _, err := db.Exec(qfqSchema); err != nil {
 			db.Close()
 			return nil, err
 		}
-		qfqSchemaReady.Store(code, struct{}{})
+		qfqSchemaReady.Store(dbPath, struct{}{})
 	}
 	return db, nil
 }
 
 // loadQfqCache 读取缓存序列与元信息,未命中或版本不符返回 false
-// tail>0 时只取最后 tail 条(日常增量场景无需载入全量历史)
+// tail>0 时多读 1 条(tail+1),确保截取后首条 K 线的 Last(昨收)准确非零
 func loadQfqCache(db *sql.DB, code string, tail int) ([]*qfqKline, *qfqMeta, bool) {
 	meta := new(qfqMeta)
 	err := db.QueryRow(
@@ -143,7 +170,7 @@ func loadQfqCache(db *sql.DB, code string, tail int) ([]*qfqKline, *qfqMeta, boo
 	var err2 error
 	if tail > 0 {
 		rows, err2 = db.Query(
-			`SELECT * FROM (SELECT date,open,high,low,close,volume,amount FROM DayKlineQfq WHERE code=? ORDER BY date DESC LIMIT ?) ORDER BY date`, code, tail)
+			`SELECT * FROM (SELECT date,open,high,low,close,volume,amount FROM DayKlineQfq WHERE code=? ORDER BY date DESC LIMIT ?) ORDER BY date`, code, tail+1)
 	} else {
 		rows, err2 = db.Query(
 			`SELECT date,open,high,low,close,volume,amount FROM DayKlineQfq WHERE code=? ORDER BY date`, code)
@@ -196,15 +223,16 @@ func rebuildQfqCache(db *sql.DB, code string, resp *protocol.KlineResp) error {
 	}
 	stmt.Close()
 
+	nowUnix := qfqNow().Unix()
 	if _, err := tx.Exec(
 		`INSERT OR REPLACE INTO QfqMeta(code,anchor_date,built_at,last_xdxr_check,cache_version) VALUES(?,?,?,?,?)`,
-		code, anchor, time.Now().Unix(), time.Now().Unix(), qfqCacheVersion); err != nil {
+		code, anchor, nowUnix, nowUnix, qfqCacheVersion); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// appendQfqBars 追加新 bar(无除权时 qfq == raw)并推进锚定日
+// appendQfqBars 追加新 bar(无除权时 qfq == raw)并推进锚定日,保留原 built_at
 func appendQfqBars(db *sql.DB, code string, bars []*protocol.Kline, newAnchor int64) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -224,9 +252,10 @@ func appendQfqBars(db *sql.DB, code string, bars []*protocol.Kline, newAnchor in
 	}
 	stmt.Close()
 
+	nowUnix := qfqNow().Unix()
 	if _, err := tx.Exec(
-		`INSERT OR REPLACE INTO QfqMeta(code,anchor_date,built_at,last_xdxr_check,cache_version) VALUES(?,?,?,?,?)`,
-		code, newAnchor, time.Now().Unix(), time.Now().Unix(), qfqCacheVersion); err != nil {
+		`UPDATE QfqMeta SET anchor_date=?, last_xdxr_check=? WHERE code=?`,
+		newAnchor, nowUnix, code); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -237,7 +266,7 @@ func saveXdxrEvents(db *sql.DB, code string, resp *protocol.XdxrResp) {
 	if resp == nil || len(resp.List) == 0 {
 		return
 	}
-	//单事务写入:避免每条 INSERT 各自 fsync
+	// 单事务写入:避免每条 INSERT 各自 fsync
 	tx, err := db.Begin()
 	if err != nil {
 		return
@@ -257,32 +286,117 @@ func saveXdxrEvents(db *sql.DB, code string, resp *protocol.XdxrResp) {
 	_ = tx.Commit()
 }
 
-// hasEffectiveXdxr 锚定日之后是否存在已生效(category=1 且事件日<=当日)的除权除息事件
-// 查询失败时保守返回 true(走回源)
-func hasEffectiveXdxr(db *sql.DB, code string, anchor time.Time) bool {
-	resp, err := client.GetXdxr(code)
+// checkEffectiveXdxr 锚定日之后是否存在已生效的可能影响价格事件
+// 查询失败、短包/截断、回显市场代码不匹配时均保守返回 true(走回源)
+func checkEffectiveXdxr(db *sql.DB, canonCode string, exchange protocol.Exchange, number string, anchor time.Time) (bool, string) {
+	resp, err := qfqFetchXdxr(canonCode)
 	if err != nil {
-		log.Printf("[qfq] XDXR 查询失败 %s: %v", code, err)
-		return true
+		log.Printf("[qfq] XDXR 查询失败 %s: %v", canonCode, err)
+		return true, "xdxr_err"
 	}
-	saveXdxrEvents(db, code, resp)
-	events := resp.ExDividendSince(anchor, time.Now())
+	if resp == nil || resp.Truncated {
+		log.Printf("[qfq] XDXR 响应不完整/截断 %s, 触发回源", canonCode)
+		return true, "xdxr_truncated"
+	}
+	if resp.HasEchoMismatch(exchange, number) {
+		log.Printf("[qfq] XDXR 回显市场/代码不匹配 %s, 触发回源", canonCode)
+		return true, "xdxr_echo_mismatch"
+	}
+	saveXdxrEvents(db, canonCode, resp)
+	events := resp.PriceAffectingEventsSince(anchor, qfqNow())
 	if len(events) > 0 {
-		log.Printf("[qfq] %s 检测到 %d 条除权除息事件,缓存失效", code, len(events))
-		return true
+		log.Printf("[qfq] %s 检测到 %d 条价格相关除权事件(首条 %s), 缓存失效", canonCode, len(events), events[0].String())
+		return true, "xdxr_event"
 	}
-	return false
+	return false, ""
 }
 
-// barsAfter 取锚定日之后的 bar(升序)
-func barsAfter(ls []*protocol.Kline, anchor int64) []*protocol.Kline {
-	rs := make([]*protocol.Kline, 0, len(ls))
+func qfqDayKey(t time.Time) int {
+	y, m, d := t.Date()
+	return y*10000 + int(m)*100 + d
+}
+
+// isBarFinalized 判断某交易日 K 线是否已收盘定格(非盘中实时 bar)
+func isBarFinalized(barTime, now time.Time) bool {
+	barDay := qfqDayKey(barTime)
+	todayDay := qfqDayKey(now)
+	if barDay < todayDay {
+		return true
+	}
+	if barDay > todayDay {
+		return false
+	}
+	// 当日 15:05 及之后视为已收盘定格
+	return now.Hour() > 15 || (now.Hour() == 15 && now.Minute() >= 5)
+}
+
+func findBarByDay(ls []*protocol.Kline, targetDay int) *protocol.Kline {
 	for _, v := range ls {
-		if v.Time.Unix() > anchor {
-			rs = append(rs, v)
+		if v != nil && qfqDayKey(v.Time) == targetDay {
+			return v
 		}
 	}
-	return rs
+	return nil
+}
+
+// fetchValidatedRawAppend 拉取原始日K尾部并执行连续性与接缝校验:
+//  1. 必须在 raw 尾部找到缓存锚定日(超出默认10根时有界扩窗至60根,仍未找到则回源防漏日)
+//  2. 锚定日缓存收盘价与 raw 收盘价差必须在容差内(<=10厘=0.01元),防漏除权或历史重述
+//  3. 新增 bar 按自然日严格递增且收盘价有效
+func fetchValidatedRawAppend(canonCode string, cachedLast *qfqKline, anchorUnix int64) ([]*protocol.Kline, bool, string) {
+	anchorDay := qfqDayKey(time.Unix(anchorUnix, 0))
+	rawResp, err := qfqFetchRawDay(canonCode, 0, qfqTailLimit)
+	if err != nil || rawResp == nil || len(rawResp.List) == 0 {
+		if err != nil {
+			log.Printf("[qfq] 原始尾部拉取失败 %s: %v", canonCode, err)
+		}
+		return nil, false, "raw_tail_err"
+	}
+
+	anchorBar := findBarByDay(rawResp.List, anchorDay)
+	if anchorBar == nil && len(rawResp.List) >= qfqTailLimit && qfqDayKey(rawResp.List[0].Time) > anchorDay {
+		// 距上次锚定超过默认窗口: 有界扩窗一次
+		if wider, err2 := qfqFetchRawDay(canonCode, 0, qfqMaxTailLimit); err2 == nil && wider != nil && len(wider.List) > 0 {
+			rawResp = wider
+			anchorBar = findBarByDay(rawResp.List, anchorDay)
+		}
+	}
+	if anchorBar == nil {
+		log.Printf("[qfq] %s 原始尾部未包含锚定日(%d), 触发回源", canonCode, anchorDay)
+		return nil, false, "no_anchor_overlap"
+	}
+
+	// 同日接缝校验: 无除权时锚定日 qfq 应等于 raw
+	diff := cachedLast.Close - anchorBar.Close
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > qfqAnchorPriceTol {
+		log.Printf("[qfq] %s 锚定日(%d)收盘价接缝偏差超限: cache=%d raw=%d diff=%d, 触发回源",
+			canonCode, anchorDay, cachedLast.Close, anchorBar.Close, diff)
+		return nil, false, "seam_price_mismatch"
+	}
+
+	// 收集锚定日之后的严格递增新 bar
+	newBars := make([]*protocol.Kline, 0, len(rawResp.List))
+	prevDay := anchorDay
+	for _, v := range rawResp.List {
+		if v == nil {
+			continue
+		}
+		d := qfqDayKey(v.Time)
+		if d <= anchorDay {
+			continue
+		}
+		if d <= prevDay || v.Close <= 0 {
+			log.Printf("[qfq] %s 原始尾部日期非单调或价格无效(day=%d prev=%d close=%d), 触发回源",
+				canonCode, d, prevDay, v.Close)
+			return nil, false, "raw_tail_invalid"
+		}
+		prevDay = d
+		newBars = append(newBars, v)
+	}
+	return newBars, true, ""
 }
 
 // buildQfqResp 缓存行转响应,Last 按上一条 close 填充(与 getQfqKlineDay 行为一致)
@@ -308,6 +422,16 @@ func buildQfqResp(ls []*qfqKline) *protocol.KlineResp {
 	return resp
 }
 
+// sliceQfqResp 按需裁剪尾部 limit 条(保留已计算好的 Last)
+func sliceQfqResp(resp *protocol.KlineResp, limit int) *protocol.KlineResp {
+	if resp == nil || limit <= 0 || len(resp.List) <= limit {
+		return resp
+	}
+	resp.List = resp.List[len(resp.List)-limit:]
+	resp.Count = uint16(len(resp.List))
+	return resp
+}
+
 // mergeAppended 把追加的 bar 接在缓存序列尾部(Last 由 buildQfqResp 统一重算)
 func mergeAppended(cached []*qfqKline, bars []*protocol.Kline) []*qfqKline {
 	for _, v := range bars {
@@ -328,75 +452,104 @@ func mergeAppended(cached []*qfqKline, bars []*protocol.Kline) []*qfqKline {
 // refresh=true 时绕过缓存回源并重建缓存
 func getQfqKlineDayCached(code string, refresh bool, tail int) (*protocol.KlineResp, error) {
 	start := time.Now()
+	canonCode, exchange, number, err := normalizeQfqCode(code)
+	if err != nil {
+		return nil, fmt.Errorf("无效证券代码 %q: %w", code, err)
+	}
+
+	outcome := "MISS"
+	missReason := "cold"
+	appendedCount := 0
 	defer func() {
-		log.Printf("[qfq] %s refresh=%v 耗时=%v", code, refresh, time.Since(start))
+		log.Printf("[qfq] %s result=%s reason=%s appended=%d refresh=%v 耗时=%v",
+			canonCode, outcome, missReason, appendedCount, refresh, time.Since(start))
 	}()
 
-	unlock := qfqCodeLock(code)
+	unlock := qfqCodeLock(canonCode)
 	defer unlock()
 
-	db, err := openQfqDB(code)
+	db, err := openQfqDB(canonCode)
 	if err != nil {
-		log.Printf("[qfq] 打开缓存库失败 %s: %v", code, err)
-		//缓存库不可用不影响主流程,退化为回源
-		return getQfqKlineDay(code)
+		log.Printf("[qfq] 打开缓存库失败 %s: %v", canonCode, err)
+		missReason = "db_open_err"
+		// 缓存库不可用不影响主流程,退化为回源
+		resp, err2 := qfqFetchSource(canonCode)
+		return sliceQfqResp(resp, tail), err2
 	}
 	defer db.Close()
 
-	if !refresh {
-		if cached, meta, ok := loadQfqCache(db, code, tail); ok {
-			if !hasEffectiveXdxr(db, code, time.Unix(meta.AnchorDate, 0)) {
-				//无除权事件:原始域尾部追加(qfq == raw,amount 为真实成交额)
-				if tail, err := client.GetKlineDay(code, 0, qfqTailLimit); err == nil && tail != nil {
-					newBars := barsAfter(tail.List, meta.AnchorDate)
-					if len(newBars) > 0 {
-						if err := appendQfqBars(db, code, newBars, newBars[len(newBars)-1].Time.Unix()); err != nil {
-							log.Printf("[qfq] 追加缓存失败 %s: %v", code, err)
-						} else {
-							cached = mergeAppended(cached, newBars)
-						}
-					} else if err := touchQfqMeta(db, code, meta.AnchorDate); err != nil {
-						log.Printf("[qfq] 更新校验时间失败 %s: %v", code, err)
+	if refresh {
+		missReason = "refresh"
+	} else if cached, meta, ok := loadQfqCache(db, canonCode, tail); ok {
+		cachedLast := cached[len(cached)-1]
+		invalidated, xdxrReason := checkEffectiveXdxr(db, canonCode, exchange, number, time.Unix(meta.AnchorDate, 0))
+		if invalidated {
+			missReason = xdxrReason
+		} else {
+			newBars, valid, rawReason := fetchValidatedRawAppend(canonCode, cachedLast, meta.AnchorDate)
+			if valid {
+				now := qfqNow()
+				persistBars := make([]*protocol.Kline, 0, len(newBars))
+				for _, b := range newBars {
+					if isBarFinalized(b.Time, now) {
+						persistBars = append(persistBars, b)
 					}
-					return buildQfqResp(cached), nil
 				}
+				if len(persistBars) > 0 {
+					if err := appendQfqBars(db, canonCode, persistBars, persistBars[len(persistBars)-1].Time.Unix()); err != nil {
+						log.Printf("[qfq] 追加缓存失败 %s: %v", canonCode, err)
+					}
+				} else if err := touchQfqMeta(db, canonCode, meta.AnchorDate); err != nil {
+					log.Printf("[qfq] 更新校验时间失败 %s: %v", canonCode, err)
+				}
+				if len(newBars) > 0 {
+					cached = mergeAppended(cached, newBars)
+				}
+				outcome = "HIT"
+				missReason = "ok"
+				appendedCount = len(newBars)
+				return sliceQfqResp(buildQfqResp(cached), tail), nil
 			}
-			//有除权事件或尾部拉取失败:落到回源
+			missReason = rawReason
 		}
 	}
 
-	//回源:直接复用既有实现(THS 全量 + TDX amount 合并)
-	resp, err := getQfqKlineDay(code)
+	// 回源:直接复用既有实现(THS 全量 + TDX amount 合并)
+	resp, err := qfqFetchSource(canonCode)
 	if err != nil {
 		return nil, err
 	}
-	//批次4（数据采集链路耗时优化技术方案 V1.1 §3.3）：只在解析成功且非空时更新缓存，
-	//已有有效缓存受保护——上游返回空列表（THS 改版/风控空页）不得清空既有缓存
+	// 批次4（数据采集链路耗时优化技术方案 V1.1 §3.3）：只在解析成功且非空时更新缓存，
+	// 已有有效缓存受保护——上游返回空列表（THS 改版/风控空页）不得清空既有缓存
 	if resp == nil || len(resp.List) == 0 {
-		log.Printf("[qfq] %s 回源结果为空，保留既有缓存不重建", code)
+		log.Printf("[qfq] %s 回源结果为空，保留既有缓存不重建", canonCode)
 		if resp == nil {
-			if cached, meta, ok := loadQfqCache(db, code, tail); ok {
-				return withQfqCacheMeta(buildQfqResp(cached), meta, true), nil
+			if cached, meta, ok := loadQfqCache(db, canonCode, tail); ok {
+				outcome = "STALE"
+				missReason = "empty_source"
+				return withQfqCacheMeta(sliceQfqResp(buildQfqResp(cached), tail), meta, true), nil
 			}
 			return nil, fmt.Errorf("回源结果为空且无有效缓存")
 		}
 		return resp, nil
 	}
-	//限流方案 20261120 §3 P0：截短/倒退防护——回源结果与既有缓存比对，
-	//疑似截短（行数骤减）或历史倒退（锚点回退）时拒绝重建：仅完整响应通过
-	//校验后才替换缓存；旧缓存继续服务并带 stale 标注（当日数据与待补核销
-	//须以实际日期为准，调用方不应把 stale 响应记作当日已齐）
-	if reason := qfqRebuildSanityCheck(db, code, resp); reason != "" {
-		log.Printf("[qfq] %s 回源结果疑似异常，保留既有缓存不重建: %s", code, reason)
-		if cached, meta, ok := loadQfqCache(db, code, tail); ok {
-			return withQfqCacheMeta(buildQfqResp(cached), meta, true), nil
+	// 限流方案 20261120 §3 P0：截短/倒退防护——回源结果与既有缓存比对，
+	// 疑似截短（行数骤减）或历史倒退（锚点回退）时拒绝重建：仅完整响应通过
+	// 校验后才替换缓存；旧缓存继续服务并带 stale 标注（当日数据与待补核销
+	// 须以实际日期为准，调用方不应把 stale 响应记作当日已齐）
+	if reason := qfqRebuildSanityCheck(db, canonCode, resp); reason != "" {
+		log.Printf("[qfq] %s 回源结果疑似异常，保留既有缓存不重建: %s", canonCode, reason)
+		if cached, meta, ok := loadQfqCache(db, canonCode, tail); ok {
+			outcome = "STALE"
+			missReason = "sanity_reject"
+			return withQfqCacheMeta(sliceQfqResp(buildQfqResp(cached), tail), meta, true), nil
 		}
-		return resp, nil
+		return sliceQfqResp(resp, tail), nil
 	}
-	if err := rebuildQfqCache(db, code, resp); err != nil {
-		log.Printf("[qfq] 重建缓存失败 %s: %v", code, err)
+	if err := rebuildQfqCache(db, canonCode, resp); err != nil {
+		log.Printf("[qfq] 重建缓存失败 %s: %v", canonCode, err)
 	}
-	return resp, nil
+	return sliceQfqResp(resp, tail), nil
 }
 
 // qfqRebuildSanityCheck 重建前 sanity（限流方案 20261120 §3 P0）：
@@ -442,11 +595,12 @@ func withQfqCacheMeta(resp *protocol.KlineResp, meta *qfqMeta, stale bool) *prot
 	return resp
 }
 
-// touchQfqMeta 无新增 bar 时仅刷新校验时间
+// touchQfqMeta 无新增 bar 时仅刷新校验时间(保留原 built_at)
 func touchQfqMeta(db *sql.DB, code string, anchor int64) error {
+	nowUnix := qfqNow().Unix()
 	_, err := db.Exec(
-		`INSERT OR REPLACE INTO QfqMeta(code,anchor_date,built_at,last_xdxr_check,cache_version) VALUES(?,?,?,?,?)`,
-		code, anchor, time.Now().Unix(), time.Now().Unix(), qfqCacheVersion)
+		`UPDATE QfqMeta SET anchor_date=?, last_xdxr_check=? WHERE code=?`,
+		anchor, nowUnix, code)
 	return err
 }
 
@@ -458,7 +612,7 @@ func handleGetKlineQfq(w http.ResponseWriter, r *http.Request) {
 	limitStr := strings.TrimSpace(r.URL.Query().Get("limit"))
 	refresh := strings.TrimSpace(r.URL.Query().Get("refresh")) == "1"
 
-	if code == "" {
+	if strings.TrimSpace(code) == "" {
 		errorResponse(w, "股票代码不能为空")
 		return
 	}
@@ -470,7 +624,7 @@ func handleGetKlineQfq(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	//week/month 需要完整日序列做转换,只有 day 支持尾部裁剪
+	// week/month 需要完整日序列做转换,只有 day 支持尾部裁剪
 	tail := 0
 	if limit > 0 && (klineType == "day" || klineType == "") {
 		tail = limit

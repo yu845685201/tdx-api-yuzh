@@ -747,9 +747,9 @@ func (this *Client) GetKlineDayUntil(code string, f func(k *protocol.Kline) bool
 	return this.GetKlineUntil(protocol.TypeKlineDay, code, f)
 }
 
-// GetXdxr 获取除权除息信息(单次协议请求,约50ms)
+// GetXdxr 获取除权除息信息(单次协议请求,约50ms;支持6位及SH/SZ/BJ带市场前缀代码)
 func (this *Client) GetXdxr(code string) (*protocol.XdxrResp, error) {
-	f, err := protocol.MXdxr.Frame(code)
+	f, err := protocol.MXdxr.FrameCode(code)
 	if err != nil {
 		return nil, err
 	}
